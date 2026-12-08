@@ -12,6 +12,9 @@ See `README.md` for what this is and how it is wired into hyprlock and hypridle.
   `nix develop -c`.
 - Linux only, because the project relies on V4L2 and hyprlock. Keep the Rust code pure Rust (no
   bindgen, no system libraries) so that the Nix build stays trivial.
+- Locking must never depend on bongo-modulator: it observes the locker and never starts or wraps
+  it. The camera must be released promptly on unlock, so no blocking without a timeout in the
+  sensor path.
 - Tunables belong in the XDG config file (`src/config.rs`). Every new key needs a default, an
   entry in `config.example.toml`, and validation. A test checks that the example matches the
   defaults.
@@ -25,14 +28,16 @@ See `README.md` for what this is and how it is wired into hyprlock and hypridle.
   - `modulator.rs`: face size → fps.
   - `output.rs`: atomic fps file writer.
   - `sensor.rs`: the sampling loop.
-  - `main.rs`: CLI with `lock`, `sense` and `cameras`.
+  - `watch.rs`: finds the locker in `/proc` and runs the sensor while it is up.
+  - `main.rs`: CLI with `watch`, `sense` and `cameras`.
 - `assets/`: the SeetaFace frontal model (BSD-2-Clause), embedded with `include_bytes!`.
 - `tests/fixtures/`: test images.
 - `nix/hyprlock-animated-image.patch`: a hyprlock patch that adds `frames`, `fps` and `fps_file` to
   `image`.
 - `nix/package.nix`: the Rust package.
-- `flake.nix`: provides `overlays.default` (`bongo-modulator` and `hyprlock-bongo`), packages, a
-  dev shell and checks.
+- `flake.nix`: provides `nixosModules.default` (`programs.bongo-modulator.enable`: patched
+  hyprlock, CLI and user service), `overlays.default` (`bongo-modulator` and `hyprlock-bongo`),
+  packages, a dev shell and checks.
 
 ## Building and checking
 

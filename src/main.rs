@@ -6,13 +6,11 @@ mod detect;
 mod modulator;
 mod output;
 mod sensor;
+mod watch;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread;
-use std::time::Duration;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -20,9 +18,6 @@ use clap::{Parser, Subcommand};
 use crate::config::Config;
 use crate::output::FpsWriter;
 use crate::sensor::Sample;
-
-/// How long `lock` waits for the sensor thread after the locker exits.
-const SENSOR_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -41,12 +36,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the screen locker and drive the cat's speed until it exits
-    Lock {
-        /// Extra arguments for the locker command
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
+    /// Watch the camera whenever the locker (hyprlock) runs, however it was started.
+    /// Meant to run as a user service.
+    Watch,
     /// Watch the camera and print what the modulator sees, without locking
     Sense {
         /// Also write the fps file, e.g. to drive a test hyprlock
@@ -83,66 +75,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 
     match cli.cmd {
-        Cmd::Lock { args } => lock(cfg, &args),
+        Cmd::Watch => watch::run(cfg).map(|()| ExitCode::SUCCESS),
         Cmd::Sense { write } => sense(&cfg, write),
         Cmd::Cameras => cameras(&cfg, &config_path),
     }
-}
-
-fn lock(cfg: Config, extra_args: &[String]) -> Result<ExitCode> {
-    let fps_path = cfg.fps_file()?;
-    let mut writer = FpsWriter::new(fps_path.clone(), cfg.output.min_change);
-    // Never let the cat get in the way of locking: file errors are only logged.
-    if let Err(e) = writer.force(cfg.output.idle_fps) {
-        log::warn!("cannot write {}: {e}", fps_path.display());
-    }
-
-    let (program, args) = cfg.lock.command.split_first().expect("validated non-empty");
-    let mut child = Command::new(program)
-        .args(args)
-        .args(extra_args)
-        .spawn()
-        .with_context(|| format!("starting locker {program:?}"))?;
-    log::info!("locker {program} started (pid {})", child.id());
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let (done_tx, done_rx) = mpsc::channel();
-    {
-        let stop = Arc::clone(&stop);
-        thread::Builder::new()
-            .name("sensor".into())
-            .spawn(move || {
-                let mut write_failed = false;
-                sensor::run(&cfg, &stop, |s| {
-                    if let Err(e) = writer.update(s.state.fps) {
-                        if !write_failed {
-                            log::warn!("cannot write {}: {e}", writer.path().display());
-                        }
-                        write_failed = true;
-                    }
-                });
-                let _ = done_tx.send(());
-            })
-            .context("spawning sensor thread")?;
-    }
-
-    let status = child.wait().context("waiting for locker")?;
-    log::info!("locker exited: {status}");
-
-    // Releasing the camera happens when the sensor thread returns, or at process exit if it is
-    // stuck waiting for a frame.
-    stop.store(true, Ordering::Relaxed);
-    if done_rx.recv_timeout(SENSOR_SHUTDOWN_GRACE).is_err() {
-        log::debug!("sensor thread did not stop in time; exiting anyway");
-    }
-    if let Err(e) = FpsWriter::new(fps_path, 0.0).remove() {
-        log::debug!("cannot remove fps file: {e}");
-    }
-
-    Ok(match status.code() {
-        Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
-        None => ExitCode::FAILURE,
-    })
 }
 
 fn sense(cfg: &Config, write: bool) -> Result<ExitCode> {

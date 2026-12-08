@@ -12,11 +12,14 @@ There are two parts:
   - The frame rate comes from a small file that hyprlock polls every 250 ms.
   - There are no signals, process spawns or image reloads per frame.
   - Without the file, the cat taps at the configured `fps`.
-- **`bongo-modulator lock`** starts the locker and watches the webcam while the screen is locked.
+- **`bongo-modulator watch`** is a user service that turns the webcam on whenever hyprlock is
+  running, however hyprlock was started (hypridle, a launcher, a keybind).
   - It finds the largest face (SeetaFace, pure Rust): a bigger face means a closer human.
   - It smooths that value and writes the target fps to `$XDG_RUNTIME_DIR/bongo-modulator/fps`.
-  - The camera is released when the locker exits.
+  - The camera is released within about a second of unlocking.
   - Frames are only processed in memory and never stored.
+  - It never starts or wraps the locker, so locking works even if this service is broken or
+    stopped. The cat then just taps at the configured `fps`.
 
 Linux only: it needs V4L2 and a Wayland compositor with `ext-session-lock-v1`, such as Hyprland.
 
@@ -30,7 +33,7 @@ and a full async image reload.
 
 ## Setup (NixOS flake)
 
-1. **Add the flake and the overlay** to your system flake:
+1. **Add the flake and enable the module** in your system flake:
    ```nix
    inputs.bongo-modulator = {
      url = "github:DmitriyNE/bongo-modulator";
@@ -38,15 +41,20 @@ and a full async image reload.
    };
 
    # in nixosSystem { modules = [ ... ]; }
-   { nixpkgs.overlays = [ inputs.bongo-modulator.overlays.default ]; }
+   inputs.bongo-modulator.nixosModules.default
 
    # in a module
-   programs.hyprlock.package = pkgs.hyprlock-bongo;
-   environment.systemPackages = [ pkgs.bongo-modulator ];
+   programs.bongo-modulator.enable = true;
    ```
-   The overlay patches *your* nixpkgs' hyprlock. The patch targets hyprlock 0.9.7.
-2. **Rebuild**, and only then change the configs below. Stock hyprlock rejects the new keys, and
-   hypridle needs `bongo-modulator` on PATH.
+   The module does the following:
+   - Applies the overlay and sets `programs.hyprlock.package = pkgs.hyprlock-bongo`. The overlay
+     patches *your* nixpkgs' hyprlock, and the patch targets hyprlock 0.9.7.
+   - Installs `bongo-modulator`.
+   - Adds the `bongo-modulator` user service, which is wanted by `graphical-session.target`.
+
+   If you only want the packages, use `overlays.default` instead and wire things up yourself.
+2. **Rebuild**, and only then change the hyprlock config. Stock hyprlock rejects the new keys.
+   If the service isn't running yet, start it with `systemctl --user start bongo-modulator`.
 3. **Set up the hyprlock `image` widget:**
    ```
    image {
@@ -60,18 +68,13 @@ and a full async image reload.
        valign   = center
    }
    ```
-4. **Set up hypridle:**
-   ```
-   listener {
-       timeout = 600
-       on-timeout = pidof hyprlock || bongo-modulator lock
-   }
-   ```
-5. **Optional config:** copy [`config.example.toml`](config.example.toml) to
+   Start hyprlock however you like. hypridle can keep `on-timeout = pidof hyprlock || hyprlock`.
+4. **Optional config:** copy [`config.example.toml`](config.example.toml) to
    `~/.config/bongo-modulator/config.toml` to pick the camera and tune the response.
    - `bongo-modulator cameras` lists the devices and shows which one the config selects.
    - `bongo-modulator sense` prints face size, excitement and fps live, which helps when tuning
      `near` and `far`.
+   - The service logs to `journalctl --user -u bongo-modulator`.
 
 ## hyprlock `image` options added by the patch
 

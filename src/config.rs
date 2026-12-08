@@ -21,7 +21,7 @@ pub struct Config {
     pub detector: DetectorConfig,
     pub proximity: ProximityConfig,
     pub output: OutputConfig,
-    pub lock: LockConfig,
+    pub watch: WatchConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -124,15 +124,19 @@ impl Default for OutputConfig {
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
-pub struct LockConfig {
-    /// Locker command spawned by `bongo-modulator lock`; extra CLI args are appended.
-    pub command: Vec<String>,
+pub struct WatchConfig {
+    /// Name of the locker process (as in `/proc/<pid>/comm`). While one runs as our user, the
+    /// screen counts as locked and the camera is watched.
+    pub process: String,
+    /// How often to check whether the locker is running, in seconds.
+    pub poll_s: f32,
 }
 
-impl Default for LockConfig {
+impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            command: vec!["hyprlock".into()],
+            process: "hyprlock".into(),
+            poll_s: 1.0,
         }
     }
 }
@@ -196,8 +200,12 @@ impl Config {
         if o.min_change < 0.0 {
             bail!("output.min_change must be >= 0");
         }
-        if self.lock.command.is_empty() || self.lock.command[0].is_empty() {
-            bail!("lock.command must name a program");
+        let w = &self.watch;
+        if w.process.is_empty() || w.process.contains('/') {
+            bail!("watch.process must be a process name, got {:?}", w.process);
+        }
+        if !(w.poll_s > 0.0 && w.poll_s <= 60.0) {
+            bail!("watch.poll_s must be in (0, 60], got {}", w.poll_s);
         }
         Ok(())
     }
@@ -235,13 +243,16 @@ pub fn runtime_dir(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     match env("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(p) if p.is_absolute() => Ok(p),
         _ => {
-            let uid = fs::metadata("/proc/self")
-                .context("XDG_RUNTIME_DIR is unset and /proc/self is unreadable")?
-                .uid();
+            let uid = current_uid().context("XDG_RUNTIME_DIR is unset")?;
             log::warn!("XDG_RUNTIME_DIR is not set; falling back to the temp dir");
             Ok(std::env::temp_dir().join(format!("{APP}-{uid}")))
         }
     }
+}
+
+/// The real uid of this process (owner of `/proc/self`), without needing libc.
+pub fn current_uid() -> io::Result<u32> {
+    Ok(fs::metadata("/proc/self")?.uid())
 }
 
 /// Expands a leading `~` or `~/` to `home`.
@@ -310,7 +321,9 @@ mod tests {
         assert!(Config::parse("[proximity]\nfar = 0.5\nnear = 0.4\n").is_err());
         assert!(Config::parse("[output]\nidle_fps = 30.0\nmax_fps = 10.0\n").is_err());
         assert!(Config::parse("[camera]\nsample_hz = 0.0\n").is_err());
-        assert!(Config::parse("[lock]\ncommand = []\n").is_err());
+        assert!(Config::parse("[watch]\nprocess = \"\"\n").is_err());
+        assert!(Config::parse("[watch]\nprocess = \"/bin/hyprlock\"\n").is_err());
+        assert!(Config::parse("[watch]\npoll_s = 0.0\n").is_err());
         assert!(Config::parse("[camera]\nwidth = \"wide\"\n").is_err());
     }
 

@@ -45,6 +45,9 @@ min_change = 0.2
 # Default: $XDG_RUNTIME_DIR/bongo-modulator/fps
 # fps_file = "/run/user/1000/bongo-modulator/fps"
 
-[lock]
-# Locker started by `bongo-modulator lock`; arguments after `--` are appended.
-command = ["hyprlock"]
+[watch]
+# `bongo-modulator watch` turns the camera on while a process with this name (as in
+# /proc/<pid>/comm) runs as your user, however it was started.
+process = "hyprlock"
+# How often to check, in seconds. The camera is released at most this long after unlocking.
+poll_s = 1.0

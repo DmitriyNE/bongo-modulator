@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::camera::{self, Camera, GrayFrame};
 use crate::config::Config;
@@ -14,6 +14,10 @@ use crate::modulator::{Modulator, State};
 
 /// How often the modulator is ticked while the camera is unavailable, so it decays to idle.
 const IDLE_TICK: Duration = Duration::from_millis(250);
+/// Longest wait for a frame before re-checking the stop flag.
+const FRAME_WAIT: Duration = Duration::from_millis(200);
+/// A camera that produces no frames for this long is treated as failed and reopened.
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
@@ -92,8 +96,19 @@ fn sample_loop(
     let period = Duration::from_secs_f32(1.0 / cfg.camera.sample_hz);
     let mut next_due = Instant::now();
     let mut frame = GrayFrame::default();
+    let mut last_frame = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        // Never block indefinitely: the stop flag must be honoured promptly so the camera is
+        // released as soon as the screen unlocks.
+        if !cam.wait_frame(FRAME_WAIT)? {
+            if last_frame.elapsed() > STALL_TIMEOUT {
+                bail!("no frames for {STALL_TIMEOUT:?}");
+            }
+            continue;
+        }
+        last_frame = Instant::now();
+
         let want = Instant::now() >= next_due;
         if !cam.next_frame(want, &mut frame)? {
             continue;

@@ -86,6 +86,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "libc",
  "linuxvideo",
  "log",
  "rustface",

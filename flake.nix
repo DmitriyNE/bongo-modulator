@@ -24,6 +24,44 @@
         });
       };
 
+      # programs.bongo-modulator.enable: patched hyprlock, the CLI, and a user service that
+      # watches the camera whenever hyprlock runs (however it was started).
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.programs.bongo-modulator;
+        in
+        {
+          options.programs.bongo-modulator = {
+            enable = lib.mkEnableOption "the webcam-driven hyprlock Bongo Cat";
+          };
+
+          config = lib.mkIf cfg.enable {
+            nixpkgs.overlays = [ self.overlays.default ];
+            programs.hyprlock.enable = lib.mkDefault true;
+            programs.hyprlock.package = pkgs.hyprlock-bongo;
+            environment.systemPackages = [ pkgs.bongo-modulator ];
+
+            systemd.user.services.bongo-modulator = {
+              description = "Speed up the hyprlock Bongo Cat when people approach the webcam";
+              documentation = [ "https://github.com/DmitriyNE/bongo-modulator" ];
+              wantedBy = [ "graphical-session.target" ];
+              partOf = [ "graphical-session.target" ];
+              after = [ "graphical-session.target" ];
+              serviceConfig = {
+                ExecStart = "${lib.getExe pkgs.bongo-modulator} watch";
+                Restart = "on-failure";
+                RestartSec = 5;
+              };
+            };
+          };
+        };
+
       packages = forAllSystems (
         pkgs:
         let

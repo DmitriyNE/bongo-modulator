@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use linuxvideo::format::{PixFormat, PixelFormat};
@@ -272,6 +274,32 @@ impl Camera {
             stride,
             downscale: cfg.downscale,
         })
+    }
+
+    /// Waits up to `timeout` for a captured frame. Returns `Ok(false)` on timeout, and an error
+    /// if the device reports a problem (e.g. it was unplugged).
+    pub fn wait_frame(&self, timeout: Duration) -> Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        loop {
+            // SAFETY: `pfd` is a valid pollfd for the duration of the call, and nfds is 1.
+            let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("waiting for a camera frame");
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                bail!("camera reported an error (poll revents {:#x})", pfd.revents);
+            }
+            return Ok(n > 0);
+        }
     }
 
     /// Blocks for the next frame. When `want` is true the frame is converted into `out` and

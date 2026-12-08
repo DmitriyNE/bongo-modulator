@@ -9,6 +9,7 @@ repository = "https://github.com/DmitriyNE/bongo-modulator"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 env_logger = "0.11.12"
+libc = "0.2"
 linuxvideo = "0.3.5"
 log = "0.4.35"
 rustface = { version = "0.1.7", default-features = false }
