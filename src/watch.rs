@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, LiveConfig};
 use crate::output::FpsWriter;
 use crate::sensor;
 
@@ -69,31 +69,55 @@ fn is_zombie(pid_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn run(cfg: Config) -> Result<()> {
+/// Runs forever. Every `watch.poll_s` it picks up config edits (invalid ones are logged and
+/// ignored) and checks whether the locker is running, starting or stopping the camera.
+pub fn run(mut live: LiveConfig) -> Result<()> {
     let uid = config::current_uid().context("finding our uid")?;
-    let fps_path = cfg.fps_file()?;
-    let poll = Duration::from_secs_f32(cfg.watch.poll_s);
-    let name = cfg.watch.process.clone();
-    let running = || process_running(Path::new("/proc"), &name, uid).context("scanning /proc");
+    let mut cfg = Arc::new(live.current().clone());
+    let mut fps_path = cfg.fps_file()?;
 
     // A crash may have left a stale value behind. Without the file, hyprlock uses its own fps.
     remove_fps_file(&fps_path);
-    log::info!("waiting for {name:?}; fps file {}", fps_path.display());
+    log::info!(
+        "waiting for {:?}; fps file {}; config {}",
+        cfg.watch.process,
+        fps_path.display(),
+        live.path().display()
+    );
 
-    let cfg = Arc::new(cfg);
+    let mut session: Option<Session> = None;
+    let mut was_locked = false;
     loop {
-        while !running()? {
-            thread::sleep(poll);
+        if live.refresh() {
+            let new = Arc::new(live.current().clone());
+            let new_fps_path = new.fps_file()?;
+            if let Some(s) = session.take() {
+                log::info!("restarting the camera with the new settings");
+                s.stop();
+            }
+            if new_fps_path != fps_path {
+                remove_fps_file(&fps_path);
+                fps_path = new_fps_path;
+            }
+            cfg = new;
         }
-        log::info!("{name} is running: watching the camera");
-        let session = Session::start(Arc::clone(&cfg), fps_path.clone())?;
 
-        while running()? {
-            thread::sleep(poll);
+        let name = &cfg.watch.process;
+        let locked = process_running(Path::new("/proc"), name, uid).context("scanning /proc")?;
+        if locked && session.is_none() {
+            if !was_locked {
+                log::info!("{name} is running: watching the camera");
+            }
+            session = Some(Session::start(Arc::clone(&cfg), fps_path.clone())?);
+        } else if !locked {
+            if let Some(s) = session.take() {
+                log::info!("{name} exited: releasing the camera");
+                s.stop();
+                remove_fps_file(&fps_path);
+            }
         }
-        log::info!("{name} exited: releasing the camera");
-        session.stop();
-        remove_fps_file(&fps_path);
+        was_locked = locked;
+        thread::sleep(Duration::from_secs_f32(cfg.watch.poll_s));
     }
 }
 

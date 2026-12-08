@@ -1,6 +1,11 @@
 # bongo-modulator config. Copy to $XDG_CONFIG_HOME/bongo-modulator/config.toml
 # (usually ~/.config/bongo-modulator/config.toml). Every key is optional; the values
 # below are the defaults. Unknown keys are an error, so typos don't go unnoticed.
+#
+# `bongo-modulator watch` picks up edits within `watch.poll_s` without a restart. An invalid
+# edit is logged (journalctl --user -u bongo-modulator) and ignored, so the settings in
+# effect stay. `sense` and `cameras` read the file when they start, and refuse to run if it
+# is invalid.
 
 [camera]
 # Which webcam to watch. Either an absolute device path (a /dev/v4l/by-id/... link is

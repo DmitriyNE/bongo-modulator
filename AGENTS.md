@@ -22,7 +22,8 @@ See `README.md` for what this is and how it is wired into hyprlock and hypridle.
 ## Layout
 
 - `src/`: the Rust binary.
-  - `config.rs`: XDG config file.
+  - `config.rs`: XDG config file. `LiveConfig` reloads it for the service, keeping the last
+    good settings when an edit is invalid.
   - `camera.rs`: V4L2 capture via `linuxvideo`, delivering RGB frames.
   - `detect.rs`: YOLOX person detection, run by `tract` (pure-Rust ONNX), on frames letterboxed
     to 416x416. The bundled weights expect raw 0-255 BGR input without mean/std

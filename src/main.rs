@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use crate::config::Config;
+use crate::config::{Config, LiveConfig};
 use crate::output::FpsWriter;
 use crate::sensor::Sample;
 
@@ -69,15 +69,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(p) => p,
         None => config::default_config_path(|k| std::env::var_os(k))?,
     };
-    let mut cfg = Config::load(&config_path)?;
-    if let Some(device) = cli.device {
-        cfg.camera.device = Some(device);
-    }
+    // Interactive commands fail on an invalid config, so the mistake is seen right away.
+    let load = || -> Result<Config> {
+        let mut cfg = Config::load(&config_path)?;
+        if let Some(device) = &cli.device {
+            cfg.camera.device = Some(device.clone());
+        }
+        Ok(cfg)
+    };
 
     match cli.cmd {
-        Cmd::Watch => watch::run(cfg).map(|()| ExitCode::SUCCESS),
-        Cmd::Sense { write } => sense(&cfg, write),
-        Cmd::Cameras => cameras(&cfg, &config_path),
+        // The service follows the file instead: edits apply live, invalid ones are logged and
+        // the settings in effect are kept.
+        Cmd::Watch => watch::run(LiveConfig::open(config_path.clone(), cli.device.clone()))
+            .map(|()| ExitCode::SUCCESS),
+        Cmd::Sense { write } => sense(&load()?, write),
+        Cmd::Cameras => cameras(&load()?, &config_path),
     }
 }
 

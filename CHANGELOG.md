@@ -15,5 +15,7 @@ would swap frames, and that crashes hyprlock.
 - Add `bongo-modulator sense` for live tuning, and `bongo-modulator cameras` to list devices.
 - Read the configuration from `$XDG_CONFIG_HOME/bongo-modulator/config.toml`. The camera is
   selectable by path or by name.
+- The service reloads the configuration when the file changes. Invalid edits are logged and
+  ignored, and the last good settings stay in effect.
 - Add a flake with `overlays.default`, which provides `bongo-modulator` and `hyprlock-bongo`.
 - Add `nixosModules.default` with `programs.bongo-modulator.enable`.

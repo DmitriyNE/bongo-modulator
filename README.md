@@ -75,6 +75,9 @@ and a full async image reload.
    - `bongo-modulator cameras` lists the devices and shows which one the config selects.
    - `bongo-modulator sense` prints person size, excitement and fps live, which helps when tuning
      `near` and `far`.
+   - The service picks up edits within `watch.poll_s` (1 s by default), with no restart
+     needed. If a lock is in progress, the camera restarts with the new settings. Invalid
+     edits are logged and ignored, and the settings in effect stay as they are.
    - The service logs to `journalctl --user -u bongo-modulator`.
 
 ## hyprlock `image` options added by the patch
