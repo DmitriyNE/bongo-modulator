@@ -1,4 +1,4 @@
-//! The sampling loop: camera → face detection → modulator, with camera retry.
+//! The sampling loop: camera → person detection → modulator, with camera retry.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 
-use crate::camera::{self, Camera, GrayFrame};
+use crate::camera::{self, Camera, RgbFrame};
 use crate::config::Config;
-use crate::detect::{Detection, FaceDetector};
+use crate::detect::{Detection, PersonDetector};
 use crate::modulator::{Modulator, State};
 
 /// How often the modulator is ticked while the camera is unavailable, so it decays to idle.
@@ -32,10 +32,10 @@ pub struct Sample {
 /// Runs until `stop` is set, calling `on_sample` for every processed frame (and periodically
 /// while the camera is down). Never returns an error: camera problems are logged and retried.
 pub fn run(cfg: &Config, stop: &AtomicBool, mut on_sample: impl FnMut(&Sample)) {
-    let mut detector = match FaceDetector::new(&cfg.detector) {
+    let mut detector = match PersonDetector::new(&cfg.detector) {
         Ok(d) => Some(d),
         Err(e) => {
-            log::error!("face detector unavailable, staying idle: {e:#}");
+            log::error!("person detector unavailable, staying idle: {e:#}");
             None
         }
     };
@@ -87,7 +87,7 @@ fn open_camera(cfg: &Config) -> Result<Camera> {
 fn sample_loop(
     cfg: &Config,
     cam: &mut Camera,
-    detector: &mut FaceDetector,
+    detector: &mut PersonDetector,
     modulator: &mut Modulator,
     stop: &AtomicBool,
     now_s: &impl Fn() -> f64,
@@ -95,7 +95,7 @@ fn sample_loop(
 ) -> Result<()> {
     let period = Duration::from_secs_f32(1.0 / cfg.camera.sample_hz);
     let mut next_due = Instant::now();
-    let mut frame = GrayFrame::default();
+    let mut frame = RgbFrame::default();
     let mut last_frame = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -116,7 +116,13 @@ fn sample_loop(
         next_due = Instant::now() + period;
 
         let t0 = Instant::now();
-        let detection = detector.detect(&frame);
+        let detection = match detector.detect(&frame) {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("detection failed, skipping frame: {e:#}");
+                continue;
+            }
+        };
         let detect_time = t0.elapsed();
         let state = modulator.update(detection.largest, now_s());
         on_sample(&Sample {

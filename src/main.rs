@@ -99,8 +99,8 @@ fn sense(cfg: &Config, write: bool) -> Result<ExitCode> {
         }
         match (s.detection, s.detect_time) {
             (Some(d), Some(t)) => println!(
-                "faces={} width={} target={:.2} excite={:.2} fps={:5.2} detect={}ms lum={}",
-                d.faces,
+                "people={} size={} target={:.2} excite={:.2} fps={:5.2} detect={}ms lum={}",
+                d.people,
                 d.largest
                     .map_or_else(|| "  -  ".into(), |w| format!("{w:.3}")),
                 s.state.target,

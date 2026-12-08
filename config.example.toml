@@ -10,25 +10,26 @@
 # device = "Poly Studio P5"
 width = 640
 height = 480
-# Frames per second run through face detection.
-sample_hz = 6.0
-# Box-downscale before detection (2 = 640x480 -> 320x240). Faster, but far faces vanish sooner.
-downscale = 2
+# Frames per second run through person detection.
+sample_hz = 4.0
 # Seconds between retries when the camera is busy, missing, or fails mid-stream.
 retry_s = 5.0
 
 [detector]
-# Smallest face to look for, in pixels of the downscaled frame (>= 20).
-min_face_px = 20
-# SeetaFace score threshold: lower finds more faces but also more false positives.
-score_threshold = 2.0
+# Bundled YOLOX person detector (COCO "person" class):
+#   "tiny": more robust, ~85 ms per frame on a desktop CPU (~1/3 of a core at 4 Hz)
+#   "nano": ~30 ms per frame, less confident with far, partial or badly lit people
+model = "tiny"
+# Minimum person confidence, 0-1. Lower finds more people but also more false positives.
+score_threshold = 0.35
 
 [proximity]
-# Width of the largest face divided by the frame width. Run `bongo-modulator sense`
-# and walk around to find good values for your desk and camera.
-far = 0.06   # at or below: nobody close, the cat idles
-near = 0.35  # at or above: someone is right in front, maximum bongo
-# Keep the last value this long after the face disappears (rides over missed detections).
+# Size of the largest person: sqrt(box area / frame area). Someone sitting right at the
+# desk is around 0.65, someone across a room around 0.2. Run `bongo-modulator sense` and
+# walk around to find good values for your desk and camera.
+far = 0.15  # at or below: nobody close, the cat idles
+near = 0.6  # at or above: someone is right in front, maximum bongo
+# Keep the last value this long after the person disappears (rides over missed detections).
 hold_s = 1.0
 # Smoothing time constants: ramp up fast, calm down slowly.
 attack_s = 0.3

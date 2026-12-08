@@ -12,7 +12,7 @@ env_logger = "0.11.12"
 libc = "0.2"
 linuxvideo = "0.3.5"
 log = "0.4.35"
-rustface = { version = "0.1.7", default-features = false }
+tract-onnx = { version = "0.23.11", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 zune-jpeg = "0.5.15"

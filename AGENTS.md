@@ -23,14 +23,17 @@ See `README.md` for what this is and how it is wired into hyprlock and hypridle.
 
 - `src/`: the Rust binary.
   - `config.rs`: XDG config file.
-  - `camera.rs`: V4L2 capture via `linuxvideo`.
-  - `detect.rs`: SeetaFace via `rustface`.
-  - `modulator.rs`: face size → fps.
+  - `camera.rs`: V4L2 capture via `linuxvideo`, delivering RGB frames.
+  - `detect.rs`: YOLOX person detection, run by `tract` (pure-Rust ONNX), on frames letterboxed
+    to 416x416. The bundled weights expect raw 0-255 BGR input without mean/std
+    normalization, despite what the demo at their release tag does.
+  - `modulator.rs`: person size → fps.
   - `output.rs`: atomic fps file writer.
   - `sensor.rs`: the sampling loop.
   - `watch.rs`: finds the locker in `/proc` and runs the sensor while it is up.
   - `main.rs`: CLI with `watch`, `sense` and `cameras`.
-- `assets/`: the SeetaFace frontal model (BSD-2-Clause), embedded with `include_bytes!`.
+- `assets/`: the YOLOX-Tiny and YOLOX-Nano ONNX models (Apache-2.0), embedded with
+  `include_bytes!`.
 - `tests/fixtures/`: test images.
 - `nix/hyprlock-animated-image.patch`: a hyprlock patch that adds `frames`, `fps` and `fps_file` to
   `image`.

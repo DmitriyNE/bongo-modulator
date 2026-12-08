@@ -14,7 +14,8 @@ There are two parts:
   - Without the file, the cat taps at the configured `fps`.
 - **`bongo-modulator watch`** is a user service that turns the webcam on whenever hyprlock is
   running, however hyprlock was started (hypridle, a launcher, a keybind).
-  - It finds the largest face (SeetaFace, pure Rust): a bigger face means a closer human.
+  - It finds people with YOLOX, a COCO-trained detector (Apache-2.0), which tract runs in pure
+    Rust. A bigger person box means a closer human, whether or not they face the camera.
   - It smooths that value and writes the target fps to `$XDG_RUNTIME_DIR/bongo-modulator/fps`.
   - The camera is released within about a second of unlocking.
   - Frames are only processed in memory and never stored.
@@ -72,7 +73,7 @@ and a full async image reload.
 4. **Optional config:** copy [`config.example.toml`](config.example.toml) to
    `~/.config/bongo-modulator/config.toml` to pick the camera and tune the response.
    - `bongo-modulator cameras` lists the devices and shows which one the config selects.
-   - `bongo-modulator sense` prints face size, excitement and fps live, which helps when tuning
+   - `bongo-modulator sense` prints person size, excitement and fps live, which helps when tuning
      `near` and `far`.
    - The service logs to `journalctl --user -u bongo-modulator`.
 
@@ -92,7 +93,8 @@ locked, you can then run `hyprctl --instance 0 dispatch exec hyprlock` from a TT
 
 ## Third-party data
 
-- `assets/seeta_fd_frontal_v1.0.bin` is the SeetaFace frontal face detection model. It is
-  BSD-2-Clause, see [`assets/SEETAFACE-LICENSE`](assets/SEETAFACE-LICENSE).
-- `tests/fixtures/faces.pgm` is a crop of the 1927 Solvay conference photograph, which is in the
+- `assets/yolox_tiny.onnx` and `assets/yolox_nano.onnx` are the YOLOX models from the
+  [0.1.1rc0 release](https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0). They
+  are Apache-2.0, see [`assets/YOLOX-LICENSE`](assets/YOLOX-LICENSE).
+- `tests/fixtures/people.pgm` is a crop of the 1927 Solvay conference photograph, which is in the
   public domain.

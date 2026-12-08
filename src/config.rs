@@ -32,10 +32,8 @@ pub struct CameraConfig {
     pub device: Option<String>,
     pub width: u32,
     pub height: u32,
-    /// How many frames per second are run through face detection.
+    /// How many frames per second are run through person detection.
     pub sample_hz: f32,
-    /// Box-downscale factor applied before detection (1 = full resolution).
-    pub downscale: u32,
     /// Seconds to wait before retrying when the camera can't be opened or fails mid-stream.
     pub retry_s: f32,
 }
@@ -46,27 +44,37 @@ impl Default for CameraConfig {
             device: None,
             width: 640,
             height: 480,
-            sample_hz: 6.0,
-            downscale: 2,
+            sample_hz: 4.0,
             retry_s: 5.0,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DetectorModel {
+    /// YOLOX-Tiny: more robust, about 85 ms per frame on a desktop CPU.
+    #[default]
+    Tiny,
+    /// YOLOX-Nano: about a third of the cost, less confident on hard cases.
+    Nano,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectorConfig {
-    /// Smallest face (in pixels of the downscaled frame) to look for; clamped to >= 20.
-    pub min_face_px: u32,
-    /// SeetaFace score threshold. Lower finds more faces but also more false positives.
-    pub score_threshold: f64,
+    /// Which bundled YOLOX model to run.
+    pub model: DetectorModel,
+    /// Minimum person confidence (objectness x class score, 0-1). Lower finds more people but
+    /// also more false positives.
+    pub score_threshold: f32,
 }
 
 impl Default for DetectorConfig {
     fn default() -> Self {
         Self {
-            min_face_px: 20,
-            score_threshold: 2.0,
+            model: DetectorModel::default(),
+            score_threshold: 0.35,
         }
     }
 }
@@ -74,11 +82,12 @@ impl Default for DetectorConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProximityConfig {
-    /// Face width / frame width at which a human counts as "far away" (excitement 0).
+    /// Person size, sqrt(box area / frame area), at which someone counts as "far away"
+    /// (excitement 0).
     pub far: f32,
-    /// Face width / frame width at which a human counts as "right in front" (excitement 1).
+    /// Person size at which someone counts as "right in front" (excitement 1).
     pub near: f32,
-    /// Keep the last value this long after a face disappears, to ride over missed detections.
+    /// Keep the last value this long after a person disappears, to ride over missed detections.
     pub hold_s: f32,
     /// Time constant for ramping excitement up.
     pub attack_s: f32,
@@ -89,8 +98,8 @@ pub struct ProximityConfig {
 impl Default for ProximityConfig {
     fn default() -> Self {
         Self {
-            far: 0.06,
-            near: 0.35,
+            far: 0.15,
+            near: 0.6,
             hold_s: 1.0,
             attack_s: 0.3,
             release_s: 2.5,
@@ -103,7 +112,7 @@ impl Default for ProximityConfig {
 pub struct OutputConfig {
     /// Animation frame rate when nobody is around.
     pub idle_fps: f32,
-    /// Animation frame rate when a face is right in front of the camera.
+    /// Animation frame rate when someone is right in front of the camera.
     pub max_fps: f32,
     /// Only rewrite the fps file when the value moves by more than this.
     pub min_change: f32,
@@ -169,14 +178,12 @@ impl Config {
         if !(c.sample_hz > 0.0 && c.sample_hz <= 60.0) {
             bail!("camera.sample_hz must be in (0, 60], got {}", c.sample_hz);
         }
-        if c.downscale == 0 || c.downscale > 8 {
-            bail!("camera.downscale must be in 1..=8, got {}", c.downscale);
-        }
         if !positive(c.retry_s.into()) {
             bail!("camera.retry_s must be > 0");
         }
-        if !positive(self.detector.score_threshold) {
-            bail!("detector.score_threshold must be > 0");
+        let t = self.detector.score_threshold;
+        if !(t > 0.0 && t <= 1.0) {
+            bail!("detector.score_threshold must be in (0, 1], got {t}");
         }
         let p = &self.proximity;
         if !(p.far >= 0.0 && p.near > p.far && p.near <= 1.0) {
@@ -296,6 +303,8 @@ mod tests {
             r#"
             [camera]
             device = "Poly Studio P5"
+            [detector]
+            model = "nano"
             [output]
             max_fps = 24.0
             "#,
@@ -305,6 +314,8 @@ mod tests {
         assert_eq!(cfg.camera.width, 640);
         assert_eq!(cfg.output.max_fps, 24.0);
         assert_eq!(cfg.output.idle_fps, 2.0);
+        assert_eq!(cfg.detector.model, DetectorModel::Nano);
+        assert_eq!(cfg.detector.score_threshold, 0.35);
         assert_eq!(cfg.proximity, ProximityConfig::default());
     }
 
@@ -321,6 +332,8 @@ mod tests {
         assert!(Config::parse("[proximity]\nfar = 0.5\nnear = 0.4\n").is_err());
         assert!(Config::parse("[output]\nidle_fps = 30.0\nmax_fps = 10.0\n").is_err());
         assert!(Config::parse("[camera]\nsample_hz = 0.0\n").is_err());
+        assert!(Config::parse("[detector]\nmodel = \"huge\"\n").is_err());
+        assert!(Config::parse("[detector]\nscore_threshold = 1.5\n").is_err());
         assert!(Config::parse("[watch]\nprocess = \"\"\n").is_err());
         assert!(Config::parse("[watch]\nprocess = \"/bin/hyprlock\"\n").is_err());
         assert!(Config::parse("[watch]\npoll_s = 0.0\n").is_err());

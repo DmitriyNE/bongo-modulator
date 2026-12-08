@@ -1,4 +1,4 @@
-//! Webcam discovery, selection and grayscale frame capture.
+//! Webcam discovery, selection and RGB frame capture.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -103,15 +103,26 @@ pub fn by_id_links(dir: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
     map
 }
 
-/// A downscaled 8-bit grayscale frame.
+/// An 8-bit RGB frame, pixels interleaved row by row.
 #[derive(Debug, Clone, Default)]
-pub struct GrayFrame {
+pub struct RgbFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
 }
 
-impl GrayFrame {
+impl RgbFrame {
+    /// Builds a color frame from 8-bit grayscale (each value copied to R, G and B).
+    #[cfg(test)]
+    pub fn from_gray(width: u32, height: u32, gray: &[u8]) -> Self {
+        Self {
+            width,
+            height,
+            data: gray.iter().flat_map(|&v| [v, v, v]).collect(),
+        }
+    }
+
+    /// Mean brightness (0-255); handy to spot a closed shutter or a dark room.
     pub fn mean(&self) -> u8 {
         if self.data.is_empty() {
             return 0;
@@ -121,73 +132,37 @@ impl GrayFrame {
     }
 }
 
-/// Extracts luma from packed YUYV (Y0 U Y1 V) and box-downscales it by `factor`.
-pub fn yuyv_to_gray(
+/// Converts packed YUYV (Y0 U Y1 V, BT.601 limited range as UVC cameras send it) to RGB.
+pub fn yuyv_to_rgb(
     src: &[u8],
     width: u32,
     height: u32,
     stride: u32,
-    factor: u32,
-    out: &mut GrayFrame,
+    out: &mut RgbFrame,
 ) -> Result<()> {
-    let (w, h, stride, f) = (
-        width as usize,
-        height as usize,
-        stride as usize,
-        factor.max(1) as usize,
-    );
-    if stride < w * 2 || src.len() < stride * (h - 1) + w * 2 {
+    let (w, h, stride) = (width as usize, height as usize, stride as usize);
+    if w % 2 != 0 || stride < w * 2 || h == 0 || src.len() < stride * (h - 1) + w * 2 {
         bail!(
-            "YUYV buffer too small: {} bytes for {width}x{height} stride {stride}",
+            "bad YUYV buffer: {} bytes for {width}x{height} stride {stride}",
             src.len()
         );
     }
-    downscale(w, h, f, out, |x, y| src[y * stride + x * 2])
-}
-
-/// Box-downscales a plain 8-bit grayscale buffer by `factor`.
-pub fn gray_downscale(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    factor: u32,
-    out: &mut GrayFrame,
-) -> Result<()> {
-    let (w, h) = (width as usize, height as usize);
-    if src.len() < w * h {
-        bail!(
-            "gray buffer too small: {} bytes for {width}x{height}",
-            src.len()
-        );
-    }
-    downscale(w, h, factor.max(1) as usize, out, |x, y| src[y * w + x])
-}
-
-fn downscale(
-    w: usize,
-    h: usize,
-    f: usize,
-    out: &mut GrayFrame,
-    px: impl Fn(usize, usize) -> u8,
-) -> Result<()> {
-    let (ow, oh) = (w / f, h / f);
-    if ow == 0 || oh == 0 {
-        bail!("frame {w}x{h} is too small to downscale by {f}");
-    }
-    out.width = ow as u32;
-    out.height = oh as u32;
+    out.width = width;
+    out.height = height;
     out.data.clear();
-    out.data.reserve(ow * oh);
-    let area = (f * f) as u32;
-    for oy in 0..oh {
-        for ox in 0..ow {
-            let mut sum = 0u32;
-            for dy in 0..f {
-                for dx in 0..f {
-                    sum += u32::from(px(ox * f + dx, oy * f + dy));
-                }
+    out.data.reserve(w * h * 3);
+    for row in src.chunks(stride).take(h) {
+        for px in row[..w * 2].as_chunks::<4>().0 {
+            let (u, v) = (i32::from(px[1]) - 128, i32::from(px[3]) - 128);
+            for y in [px[0], px[2]] {
+                let c = 298 * (i32::from(y) - 16) + 128;
+                let clamp = |x: i32| (x >> 8).clamp(0, 255) as u8;
+                out.data.extend_from_slice(&[
+                    clamp(c + 409 * v),
+                    clamp(c - 100 * u - 208 * v),
+                    clamp(c + 516 * u),
+                ]);
             }
-            out.data.push(((sum + area / 2) / area) as u8);
         }
     }
     Ok(())
@@ -206,7 +181,6 @@ pub struct Camera {
     width: u32,
     height: u32,
     stride: u32,
-    downscale: u32,
 }
 
 impl Camera {
@@ -272,7 +246,6 @@ impl Camera {
             width,
             height,
             stride,
-            downscale: cfg.downscale,
         })
     }
 
@@ -305,22 +278,16 @@ impl Camera {
     /// Blocks for the next frame. When `want` is true the frame is converted into `out` and
     /// `Ok(true)` is returned; otherwise the frame is just recycled. Dequeuing every frame keeps
     /// the driver's queue fresh, so the frame we do convert is never stale.
-    pub fn next_frame(&mut self, want: bool, out: &mut GrayFrame) -> Result<bool> {
-        let (enc, w, h, stride, f) = (
-            self.encoding,
-            self.width,
-            self.height,
-            self.stride,
-            self.downscale,
-        );
+    pub fn next_frame(&mut self, want: bool, out: &mut RgbFrame) -> Result<bool> {
+        let (enc, w, h, stride) = (self.encoding, self.width, self.height, self.stride);
         self.stream
             .dequeue(|buf| {
                 if !want || buf.is_error() {
                     return Ok(false);
                 }
                 let res = match enc {
-                    Encoding::Yuyv => yuyv_to_gray(&buf, w, h, stride, f, out),
-                    Encoding::Mjpeg => mjpeg_to_gray(&buf, f, out),
+                    Encoding::Yuyv => yuyv_to_rgb(&buf, w, h, stride, out),
+                    Encoding::Mjpeg => mjpeg_to_rgb(&buf, out),
                 };
                 res.map(|()| true)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
@@ -329,23 +296,22 @@ impl Camera {
     }
 }
 
-fn mjpeg_to_gray(data: &[u8], factor: u32, out: &mut GrayFrame) -> Result<()> {
+fn mjpeg_to_rgb(data: &[u8], out: &mut RgbFrame) -> Result<()> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(data), opts);
-    let luma = dec.decode().map_err(|e| anyhow!("MJPEG decode: {e:?}"))?;
+    out.data = dec.decode().map_err(|e| anyhow!("MJPEG decode: {e:?}"))?;
     let info = dec
         .info()
         .ok_or_else(|| anyhow!("MJPEG frame without header"))?;
-    gray_downscale(
-        &luma,
-        u32::from(info.width),
-        u32::from(info.height),
-        factor,
-        out,
-    )
+    out.width = u32::from(info.width);
+    out.height = u32::from(info.height);
+    if out.data.len() != out.width as usize * out.height as usize * 3 {
+        bail!("MJPEG frame decoded to an unexpected size");
+    }
+    Ok(())
 }
 
 /// Supported formats and frame sizes of a device, for `bongo-modulator cameras`.
@@ -452,33 +418,47 @@ mod tests {
         assert!(resolve_device(None, &[]).is_err());
     }
 
-    #[test]
-    fn yuyv_luma_extraction_and_downscale() {
-        // 4x2 frame, stride 10 (2 bytes padding). Y values 10,20,30,40 / 50,60,70,80.
-        let mut src = Vec::new();
-        for row in [[10u8, 20, 30, 40], [50, 60, 70, 80]] {
-            for y in row {
-                src.extend_from_slice(&[y, 128]);
-            }
-            src.extend_from_slice(&[0, 0]);
-        }
-        let mut out = GrayFrame::default();
-        yuyv_to_gray(&src, 4, 2, 10, 1, &mut out).unwrap();
-        assert_eq!((out.width, out.height), (4, 2));
-        assert_eq!(out.data, [10, 20, 30, 40, 50, 60, 70, 80]);
-
-        yuyv_to_gray(&src, 4, 2, 10, 2, &mut out).unwrap();
-        assert_eq!((out.width, out.height), (2, 1));
-        assert_eq!(out.data, [35, 55]); // (10+20+50+60)/4, (30+40+70+80)/4
-
-        assert!(yuyv_to_gray(&src[..15], 4, 2, 10, 1, &mut out).is_err());
-        assert!(yuyv_to_gray(&src, 4, 2, 10, 4, &mut out).is_err());
+    /// One YUYV macropixel (two pixels sharing U and V).
+    fn yuyv(y0: u8, u: u8, y1: u8, v: u8) -> [u8; 4] {
+        [y0, u, y1, v]
     }
 
     #[test]
-    fn gray_downscale_rounds() {
-        let mut out = GrayFrame::default();
-        gray_downscale(&[0, 1, 1, 1], 2, 2, 2, &mut out).unwrap();
-        assert_eq!(out.data, [1]); // 3/4 rounds to 1
+    fn yuyv_converts_bt601_limited_range() {
+        let mut out = RgbFrame::default();
+        // Black (Y=16) and white (Y=235) with neutral chroma.
+        yuyv_to_rgb(&yuyv(16, 128, 235, 128), 2, 1, 4, &mut out).unwrap();
+        assert_eq!(out.data, [0, 0, 0, 255, 255, 255]);
+        // BT.601 primaries: red (81, 90, 240), green (145, 54, 34), blue (41, 240, 110).
+        let close =
+            |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 3);
+        for (y, u, v, want) in [
+            (81, 90, 240, [255, 0, 0]),
+            (145, 54, 34, [0, 255, 0]),
+            (41, 240, 110, [0, 0, 255]),
+        ] {
+            yuyv_to_rgb(&yuyv(y, u, y, v), 2, 1, 4, &mut out).unwrap();
+            assert!(close(&out.data[..3], want), "{y},{u},{v} -> {:?}", out.data);
+            assert_eq!(out.data[..3], out.data[3..]);
+        }
+    }
+
+    #[test]
+    fn yuyv_honours_stride_and_rejects_bad_buffers() {
+        // 2x2 frame with 2 bytes of padding per row.
+        let mut src = Vec::new();
+        src.extend_from_slice(&yuyv(16, 128, 16, 128));
+        src.extend_from_slice(&[9, 9]);
+        src.extend_from_slice(&yuyv(235, 128, 235, 128));
+        src.extend_from_slice(&[9, 9]);
+        let mut out = RgbFrame::default();
+        yuyv_to_rgb(&src, 2, 2, 6, &mut out).unwrap();
+        assert_eq!((out.width, out.height), (2, 2));
+        assert_eq!(out.data, [0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(out.mean(), 127);
+
+        assert!(yuyv_to_rgb(&src[..9], 2, 2, 6, &mut out).is_err()); // truncated
+        assert!(yuyv_to_rgb(&src, 3, 1, 6, &mut out).is_err()); // odd width
+        assert!(yuyv_to_rgb(&src, 2, 2, 3, &mut out).is_err()); // stride too small
     }
 }
