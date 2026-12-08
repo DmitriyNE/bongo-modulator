@@ -2,22 +2,25 @@
 name = "bongo-modulator"
 version = "0.1.0"
 edition = "2021"
-resolver = "2"
+description = "Makes the hyprlock Bongo Cat tap faster as humans approach the webcam"
+repository = "https://github.com/DmitriyNE/bongo-modulator"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sysinfo = "0.35"
-candle-core = "0.9"
-candle-onnx = "0.9"
-nokhwa = { version = "0.10", features = ["input-native"] }
-image = "0.25"
-hf-hub = { version = "0.4.2", default-features = false, features = ["ureq"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+linuxvideo = "0.3.5"
+log = "0.4.35"
+rustface = { version = "0.1.7", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+zune-jpeg = "0.5.15"
 
-[dev-dependencies]
-proptest = "1"
-tempfile = "3"
-serial_test = "3"
+[profile.release]
+lto = "thin"
+
+# Face detection is unusably slow without optimisation, even during development.
+[profile.dev.package."*"]
+opt-level = 3
+[profile.dev]
+opt-level = 1

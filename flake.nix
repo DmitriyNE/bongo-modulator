@@ -1,160 +1,54 @@
 {
-  description = "bongo-modulator dev shell";
+  description = "bongo-modulator: a hyprlock Bongo Cat that bongos faster as humans approach";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-23.11";
-  inputs.rust-overlay.url = "github:oxalica/rust-overlay";
-  inputs.cargo2nix.url = "github:cargo2nix/cargo2nix/release-0.11.0";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { self, nixpkgs, rust-overlay, cargo2nix }:
+  outputs =
+    { self, nixpkgs }:
     let
-      system = "x86_64-linux";
-      pkgs = import nixpkgs {
-        inherit system;
-        overlays = [
-          cargo2nix.overlays.default
-          rust-overlay.overlays.default
-        ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+    in
+    {
+      # Apply this to the system's nixpkgs so hyprlock-bongo patches exactly the hyprlock it ships.
+      overlays.default = final: prev: {
+        bongo-modulator = final.callPackage ./nix/package.nix { };
+
+        # hyprlock with animated image frames (`frames`, `fps`, `fps_file` in `image { }`).
+        # The patch targets hyprlock 0.9.7; a nixpkgs bump may need it refreshed.
+        hyprlock-bongo = prev.hyprlock.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./nix/hyprlock-animated-image.patch ];
+        });
       };
-      rustToolchain = pkgs.rust-bin.stable.latest.default;
-      rustPlatform = pkgs.makeRustPlatform {
-        cargo = rustToolchain;
-        rustc = rustToolchain;
-      };
-      rustPkgs = pkgs.rustBuilder.makePackageSet {
-        rustToolchain = rustToolchain;
-        packageFun = import ./Cargo.nix;
-        # enforce strict Cargo.nix vs Cargo.lock matching for reproducibility
-        ignoreLockHash = false;
-        packageOverrides = pkgs:
-          pkgs.rustBuilder.overrides.all ++ [
-            (pkgs.rustBuilder.rustLib.makeOverride {
-              name = "v4l2-sys-mit";
-              overrideAttrs = old: {
-                buildInputs = (old.buildInputs or []) ++ [
-                  pkgs.llvmPackages.libclang
-                  pkgs.linuxHeaders
-                ];
-                LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-                BINDGEN_EXTRA_CLANG_ARGS = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
-              };
-            })
+
+      packages = forAllSystems (
+        pkgs:
+        let
+          p = pkgs.extend self.overlays.default;
+        in
+        {
+          inherit (p) bongo-modulator hyprlock-bongo;
+          default = p.bongo-modulator;
+        }
+      );
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.bongo-modulator ];
+          packages = with pkgs; [
+            clippy
+            rustfmt
+            rust-analyzer
           ];
-      };
-    in {
-      packages.${system}.default = (rustPkgs.workspace.bongo-modulator {}).overrideAttrs (old: {
-        nativeBuildInputs = (old.nativeBuildInputs or []) ++ [
-          pkgs.pkg-config
-          pkgs.protobuf
-          pkgs.llvmPackages.libclang
-          pkgs.linuxHeaders
-        ];
-        buildInputs = (old.buildInputs or []) ++ [ pkgs.llvmPackages.libclang pkgs.libv4l ];
-        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-        BINDGEN_EXTRA_CLANG_ARGS = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
-        postInstall = (old.postInstall or "") + ''
-          mkdir -p $out/lib/systemd/system
-          cat > $out/lib/systemd/system/bongo-modulator.service <<EOF
-          [Unit]
-          Description=Bongo Modulator daemon
-          After=network.target
-
-          [Service]
-          ExecStart=$out/bin/bongo-modulator daemon
-          Restart=on-failure
-
-          [Install]
-          WantedBy=multi-user.target
-          EOF
-        '';
+          RUST_BACKTRACE = "1";
+        };
       });
 
-      devShells.${system}.default = pkgs.mkShell {
-        buildInputs = [
-          rustToolchain
-          pkgs.cargo-nextest
-          # regenerate Cargo.nix as needed
-          cargo2nix.packages.${system}.default
-          pkgs.pkg-config
-          pkgs.protobuf
-          pkgs.llvmPackages.libclang
-          pkgs.linuxHeaders
-          pkgs.libv4l
-        ];
-        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-        BINDGEN_EXTRA_CLANG_ARGS = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
-      };
-
-      checks.${system} = let
-        devInputs = [
-          rustToolchain
-          pkgs.cargo-nextest
-          pkgs.pkg-config
-          pkgs.protobuf
-          pkgs.llvmPackages.libclang
-          pkgs.linuxHeaders
-          pkgs.libv4l
-        ];
-        commonEnv = {
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-          BINDGEN_EXTRA_CLANG_ARGS = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
-        };
-        cargoArtifacts = rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
-      in {
-        fmtCheck = rustPlatform.buildRustPackage {
-          pname = "bongo-modulator-fmt";
-          version = "0";
-          src = self;
-          cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = devInputs;
-          inherit (commonEnv) LIBCLANG_PATH BINDGEN_EXTRA_CLANG_ARGS;
-          CARGO_HOME = cargoArtifacts;
-          doCheck = false;
-          buildPhase = ''
-            cargo fmt --all -- --check
-          '';
-          installPhase = ''
-            touch $out
-          '';
-        };
-        clippyCheck = rustPlatform.buildRustPackage {
-          pname = "bongo-modulator-clippy";
-          version = "0";
-          src = self;
-          cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = devInputs;
-          buildInputs = [ pkgs.llvmPackages.libclang pkgs.libv4l ];
-          inherit (commonEnv) LIBCLANG_PATH BINDGEN_EXTRA_CLANG_ARGS;
-          CARGO_HOME = cargoArtifacts;
-          doCheck = false;
-          buildPhase = ''
-            cargo clippy --offline -- -D warnings
-          '';
-          installPhase = ''
-            touch $out
-          '';
-        };
-
-        nextestCheck = rustPlatform.buildRustPackage {
-          pname = "bongo-modulator-nextest";
-          version = "0";
-          src = self;
-          cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = devInputs;
-          buildInputs = [ pkgs.llvmPackages.libclang pkgs.libv4l ];
-          inherit (commonEnv) LIBCLANG_PATH BINDGEN_EXTRA_CLANG_ARGS;
-          CARGO_HOME = cargoArtifacts;
-          doCheck = false;
-          buildPhase = ''
-            cargo nextest run --offline
-          '';
-          installPhase = ''
-            touch $out
-          '';
-        };
-      };
-
-      clippyCheck = self.checks.${system}.clippyCheck;
-      nextestCheck = self.checks.${system}.nextestCheck;
-      fmtCheck = self.checks.${system}.fmtCheck;
+      checks = forAllSystems (pkgs: {
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) bongo-modulator hyprlock-bongo;
+      });
     };
 }

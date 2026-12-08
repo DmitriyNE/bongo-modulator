@@ -1,90 +1,95 @@
-# Bongo modulator
+# bongo-modulator
 
-This project modulates bongo cat intensity on the Hyprlock lockscreen.
-It targets POSIX-compliant systems (Linux and macOS) only.
+Bongo Cat on the [hyprlock](https://github.com/hyprwm/hyprlock) screen, bongoing faster the
+closer a human gets to the webcam.
 
-The daemon periodically sends `SIGUSR2` to Hyprlock so it refreshes its image
-element. Hyprlock retrieves frames by running `bongo-modulator next-image`
-which requests the next frame from the daemon over the Unix socket. The daemon
-maintains its own list of frames, read from a directory named `images/` by
-default. You can point the daemon at a different folder with `--dir` or by
-setting `BONGO_IMAGE_DIR` in the environment. If the chosen directory is empty or
-missing the daemon returns no path and `next-image` reports an error.
-The daemon assumes the Hyprlock process name is `hyprlock`; override it with
-`--process` when needed.
-Configuration is persisted in `state.json` and updates are sent to the daemon
-so changes take effect immediately.
+There are two parts:
 
-## Usage
+- **`hyprlock-bongo`** is hyprlock with a small patch
+  ([`nix/hyprlock-animated-image.patch`](nix/hyprlock-animated-image.patch)) that gives the
+  `image` widget animated frames.
+  - The frames are preloaded once and cycled by hyprlock's own main-thread timer.
+  - The frame rate comes from a small file that hyprlock polls every 250 ms.
+  - There are no signals, process spawns or image reloads per frame.
+  - Without the file, the cat taps at the configured `fps`.
+- **`bongo-modulator lock`** starts the locker and watches the webcam while the screen is locked.
+  - It finds the largest face (SeetaFace, pure Rust): a bigger face means a closer human.
+  - It smooths that value and writes the target fps to `$XDG_RUNTIME_DIR/bongo-modulator/fps`.
+  - The camera is released when the locker exits.
+  - Frames are only processed in memory and never stored.
 
-```bash
-bongo-modulator daemon       # start the signalling service
-bongo-modulator daemon --process hyprlock  # custom process name
-bongo-modulator next-image   # print path to next frame
-bongo-modulator mode ai      # enable AI mode (YOLOv8)
-bongo-modulator mode fps 10  # set manual FPS
-```
+Linux only: it needs V4L2 and a Wayland compositor with `ext-session-lock-v1`, such as Hyprland.
 
-A `bongo-modulator.service` unit is included for running the daemon under
-systemd. Enable it with `systemctl enable --now bongo-modulator.service`.
+## Why not SIGUSR2 + `reload_cmd`?
 
-See `AGENTS.md` for contribution guidelines and `CHANGELOG.md` for release
-notes.
+That was the previous approach, and it crashes hyprlock. hyprlock's SIGUSR2 handler runs timer
+callbacks directly inside the signal handler: `spawnSync`, which forks, and `addTimer`, which takes
+a mutex. Doing that ten times a second eventually interrupts the main thread while it holds one of
+those locks or is in the middle of a fork. Every frame also went through a blocking process spawn
+and a full async image reload.
 
-## AI mode
+## Setup (NixOS flake)
 
-To use AI-based FPS modulation, set the `BONGO_YOLO_MODEL` environment variable
-to the desired model filename. If the file does not exist locally the daemon
-automatically downloads it from the Hugging Face hub (defaults to
-`yolov8n-onnx-web/yolov8n.onnx` from `salim4n/yolov8n-detect-onnx`). The repository can
-be overridden with `BONGO_YOLO_REPO`. The
-daemon captures frames with the `nokhwa` crate (camera index `0`) and uses the
-model via the pure-Rust `candle` runtime to estimate how many people are in
-front of the camera. The FPS value is updated based on the detection results.
+1. **Add the flake and the overlay** to your system flake:
+   ```nix
+   inputs.bongo-modulator = {
+     url = "github:DmitriyNE/bongo-modulator";
+     inputs.nixpkgs.follows = "nixpkgs";
+   };
 
-Building `nokhwa` requires libclang. When not using the provided Nix flake,
-set the `LIBCLANG_PATH` environment variable to the directory containing
-`libclang.so`.
-On Linux, you'll also need the Video4Linux headers (e.g. via `libv4l-dev`).
+   # in nixosSystem { modules = [ ... ]; }
+   { nixpkgs.overlays = [ inputs.bongo-modulator.overlays.default ]; }
 
-## Nix build
+   # in a module
+   programs.hyprlock.package = pkgs.hyprlock-bongo;
+   environment.systemPackages = [ pkgs.bongo-modulator ];
+   ```
+   The overlay patches *your* nixpkgs' hyprlock. The patch targets hyprlock 0.9.7.
+2. **Rebuild**, and only then change the configs below. Stock hyprlock rejects the new keys, and
+   hypridle needs `bongo-modulator` on PATH.
+3. **Set up the hyprlock `image` widget:**
+   ```
+   image {
+       monitor  = DP-2
+       frames   = ~/bongo-cat/paws-down.png, ~/bongo-cat/paws-up.png
+       fps      = 2                                    # used while bongo-modulator isn't running
+       fps_file = /run/user/1000/bongo-modulator/fps   # $XDG_RUNTIME_DIR of your user
+       size     = 400
+       position = 0, 0
+       halign   = center
+       valign   = center
+   }
+   ```
+4. **Set up hypridle:**
+   ```
+   listener {
+       timeout = 600
+       on-timeout = pidof hyprlock || bongo-modulator lock
+   }
+   ```
+5. **Optional config:** copy [`config.example.toml`](config.example.toml) to
+   `~/.config/bongo-modulator/config.toml` to pick the camera and tune the response.
+   - `bongo-modulator cameras` lists the devices and shows which one the config selects.
+   - `bongo-modulator sense` prints face size, excitement and fps live, which helps when tuning
+     `near` and `far`.
 
-The project uses [cargo2nix](https://github.com/cargo2nix/cargo2nix) for
-reproducible builds. Regenerate `Cargo.nix` whenever `Cargo.toml` or
-`Cargo.lock` changes:
+## hyprlock `image` options added by the patch
 
-The Nix flake bundles the latest stable Rust toolchain (currently 1.87) so
-crates requiring newer compiler features build reliably.
+| key        | default | meaning                                                              |
+|------------|---------|----------------------------------------------------------------------|
+| `frames`   | `""`    | Comma-separated image paths. Non-empty turns on animation and `path` is ignored. |
+| `fps`      | `4`     | Frame rate when there is no `fps_file` or the file is missing. `0` pauses the animation. |
+| `fps_file` | `""`    | File holding a float fps, polled every 250 ms. Clamped to [0, 60]. Unparsable content keeps the last value. |
 
-```bash
-cachix watch-exec bongo-modulator -- \
-  cargo2nix --overwrite
-```
+## Safe testing
 
-Before building ensure your Cachix credentials are configured:
+Try the patched hyprlock in a nested or headless compositor before relying on it. Also set
+`misc:allow_session_lock_restore = true` in Hyprland. If hyprlock ever dies while the screen is
+locked, you can then run `hyprctl --instance 0 dispatch exec hyprlock` from a TTY.
 
-```bash
-cachix authtoken <token>
-```
+## Third-party data
 
-Build with Nix and upload the artifacts:
-
-```bash
-nix build
-cachix push bongo-modulator result
-```
-
-This keeps the binary cache current for all contributors.
-
-## Development
-
-Enter the dev shell and run the standard checks before committing:
-
-```bash
-nix develop
-cargo fmt --all
-cargo clippy -- -D warnings
-cargo nextest run
-```
-
-You may also run these commands non-interactively with `nix develop -c`.
+- `assets/seeta_fd_frontal_v1.0.bin` is the SeetaFace frontal face detection model. It is
+  BSD-2-Clause, see [`assets/SEETAFACE-LICENSE`](assets/SEETAFACE-LICENSE).
+- `tests/fixtures/faces.pgm` is a crop of the 1927 Solvay conference photograph, which is in the
+  public domain.

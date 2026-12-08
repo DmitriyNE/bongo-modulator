@@ -1,0 +1,511 @@
+image: add animated frames with an externally controlled frame rate
+
+Patch for hyprlock 0.9.7, applied by the bongo-modulator flake overlay.
+
+New image widget options:
+  frames   = comma-separated image paths; non-empty enables animation
+  fps      = default frame rate (float, default 4, 0 pauses)
+  fps_file = optional file polled every 250ms holding the current fps
+
+Frames are preloaded once (with the static assets, before locking) and
+cycled by a main-thread timer that only re-renders the widget's output
+on frame changes. No process spawns, no reloads and no signals per frame.
+A missing fps_file falls back to fps; unparsable content keeps the last
+value.
+---
+ src/config/ConfigManager.cpp          |   6 +
+ src/helpers/MiscFunctions.cpp         |  21 +++
+ src/helpers/MiscFunctions.hpp         |   4 +
+ src/renderer/AsyncResourceManager.cpp |   6 +
+ src/renderer/widgets/Image.cpp        | 253 +++++++++++++++++++++-----
+ src/renderer/widgets/Image.hpp        |  27 +++
+ 6 files changed, 275 insertions(+), 42 deletions(-)
+
+diff --git a/src/config/ConfigManager.cpp b/src/config/ConfigManager.cpp
+index a7872f5..5b5b330 100644
+--- a/src/config/ConfigManager.cpp
++++ b/src/config/ConfigManager.cpp
+@@ -303,6 +303,9 @@ void CConfigManager::init() {
+     m_config.addSpecialConfigValue("image", "rotate", Hyprlang::FLOAT{0});
+     m_config.addSpecialConfigValue("image", "reload_time", Hyprlang::INT{-1});
+     m_config.addSpecialConfigValue("image", "reload_cmd", Hyprlang::STRING{""});
++    m_config.addSpecialConfigValue("image", "frames", Hyprlang::STRING{""});
++    m_config.addSpecialConfigValue("image", "fps", Hyprlang::FLOAT{4});
++    m_config.addSpecialConfigValue("image", "fps_file", Hyprlang::STRING{""});
+     m_config.addSpecialConfigValue("image", "zindex", Hyprlang::INT{0});
+     SHADOWABLE("image");
+     CLICKABLE("image");
+@@ -476,6 +479,9 @@ std::vector<CConfigManager::SWidgetConfig> CConfigManager::getWidgetConfigs() {
+                 {"rotate", m_config.getSpecialConfigValue("image", "rotate", k.c_str())},
+                 {"reload_time", m_config.getSpecialConfigValue("image", "reload_time", k.c_str())},
+                 {"reload_cmd", m_config.getSpecialConfigValue("image", "reload_cmd", k.c_str())},
++                {"frames", m_config.getSpecialConfigValue("image", "frames", k.c_str())},
++                {"fps", m_config.getSpecialConfigValue("image", "fps", k.c_str())},
++                {"fps_file", m_config.getSpecialConfigValue("image", "fps_file", k.c_str())},
+                 {"zindex", m_config.getSpecialConfigValue("image", "zindex", k.c_str())},
+                 SHADOWABLE("image"),
+                 CLICKABLE("image"),
+diff --git a/src/helpers/MiscFunctions.cpp b/src/helpers/MiscFunctions.cpp
+index 8bd70f4..4819e31 100644
+--- a/src/helpers/MiscFunctions.cpp
++++ b/src/helpers/MiscFunctions.cpp
+@@ -171,3 +171,24 @@ std::string getUsernameForCurrentUid() {
+ 
+     return std::string{uidPassword->pw_name};
+ }
++
++std::vector<std::string> splitFramePaths(const std::string& list) {
++    std::vector<std::string> result;
++    size_t                   start = 0;
++
++    while (start <= list.size()) {
++        size_t end = list.find(',', start);
++        if (end == std::string::npos)
++            end = list.size();
++
++        auto entry = list.substr(start, end - start);
++        entry.erase(0, entry.find_first_not_of(" \t"));
++        entry.erase(entry.find_last_not_of(" \t") + 1);
++        if (!entry.empty())
++            result.emplace_back(std::move(entry));
++
++        start = end + 1;
++    }
++
++    return result;
++}
+diff --git a/src/helpers/MiscFunctions.hpp b/src/helpers/MiscFunctions.hpp
+index 0240155..71f05f0 100644
+--- a/src/helpers/MiscFunctions.hpp
++++ b/src/helpers/MiscFunctions.hpp
+@@ -1,10 +1,14 @@
+ #pragma once
+ 
+ #include <string>
++#include <vector>
+ #include <hyprlang.hpp>
+ #include <hyprutils/math/Vector2D.hpp>
+ 
+ std::string absolutePath(const std::string&, const std::string&);
++
++// Splits a comma-separated list of paths, trimming whitespace and dropping empty entries.
++std::vector<std::string> splitFramePaths(const std::string& list);
+ int64_t     configStringToInt(const std::string& VALUE);
+ int         createPoolFile(size_t size, std::string& name);
+ std::string spawnSync(const std::string& cmd);
+diff --git a/src/renderer/AsyncResourceManager.cpp b/src/renderer/AsyncResourceManager.cpp
+index 9e9e789..318d352 100644
+--- a/src/renderer/AsyncResourceManager.cpp
++++ b/src/renderer/AsyncResourceManager.cpp
+@@ -98,6 +98,12 @@ void CAsyncResourceManager::enqueueStaticAssets() {
+     const auto CWIDGETS = g_pConfigManager->getWidgetConfigs();
+ 
+     for (auto& c : CWIDGETS) {
++        if (c.type == "image") {
++            // Preload animation frames before locking, so the animation starts right away.
++            for (const auto& frame : splitFramePaths(std::any_cast<Hyprlang::STRING>(c.values.at("frames"))))
++                requestImage(frame, 0, nullptr);
++        }
++
+         if (c.type == "background" || c.type == "image") {
+             std::string path = std::any_cast<Hyprlang::STRING>(c.values.at("path"));
+ 
+diff --git a/src/renderer/widgets/Image.cpp b/src/renderer/widgets/Image.cpp
+index ded6d4c..aa3a9c1 100644
+--- a/src/renderer/widgets/Image.cpp
++++ b/src/renderer/widgets/Image.cpp
+@@ -5,10 +5,24 @@
+ #include "../../helpers/Log.hpp"
+ #include "../../helpers/MiscFunctions.hpp"
+ #include "../../config/ConfigDataValues.hpp"
++#include <algorithm>
+ #include <cmath>
++#include <fstream>
+ #include <hyprlang.hpp>
+ #include <hyprutils/math/Vector2D.hpp>
+ 
++// Upper bound for animated image frame rates.
++constexpr float                     MAX_ANIMATION_FPS = 60.F;
++// How often `fps_file` is re-read, and how often a paused animation (fps == 0) checks back.
++constexpr std::chrono::milliseconds ANIMATION_POLL_INTERVAL{250};
++
++static std::chrono::microseconds frameInterval(float fps) {
++    if (fps <= 0.F)
++        return ANIMATION_POLL_INTERVAL;
++
++    return std::chrono::microseconds(static_cast<int64_t>(1'000'000.0 / fps));
++}
++
+ CImage::~CImage() {
+     reset();
+ }
+@@ -75,6 +89,64 @@ void CImage::plantTimer() {
+         imageTimer = g_pHyprlock->addTimer(std::chrono::seconds(reloadTime), [REF = m_self](auto, auto) { onTimer(REF); }, nullptr, false);
+ }
+ 
++void CImage::plantAnimTimer() {
++    // force = false: SIGUSR2 must never fire animation timers.
++    m_animTimer = g_pHyprlock->addTimer(
++        frameInterval(m_fps),
++        [REF = m_self](auto, auto) {
++            if (auto PIMAGE = REF.lock(); PIMAGE)
++                PIMAGE->onAnimTick();
++        },
++        nullptr, false);
++}
++
++void CImage::plantFpsPollTimer() {
++    m_fpsPollTimer = g_pHyprlock->addTimer(
++        ANIMATION_POLL_INTERVAL,
++        [REF = m_self](auto, auto) {
++            if (auto PIMAGE = REF.lock(); PIMAGE)
++                PIMAGE->onFpsPoll();
++        },
++        nullptr, false);
++}
++
++void CImage::onAnimTick() {
++    if (m_fps > 0.F && m_frames.size() > 1) {
++        m_currentFrame = (m_currentFrame + 1) % m_frames.size();
++        // The shadow is rendered from the widget itself, so it has to follow the frame.
++        // markShadowDirty() needs the GL context, so draw() takes care of it.
++        firstRender = true;
++        g_pHyprlock->renderOutput(stringPort);
++    }
++
++    plantAnimTimer();
++}
++
++void CImage::onFpsPoll() {
++    const float   OLDFPS = m_fps;
++
++    std::ifstream file(m_fpsFile);
++    if (!file.is_open())
++        m_fps = m_defaultFps; // no file: nobody is driving us, use the configured rate
++    else {
++        float value = 0.F;
++        if (file >> value && std::isfinite(value))
++            m_fps = std::clamp(value, 0.F, MAX_ANIMATION_FPS);
++        // unparsable content: keep the last good value
++    }
++
++    // When speeding up, don't wait out the (long) interval that is already scheduled.
++    if (m_fps > OLDFPS && m_animTimer && !m_animTimer->cancelled()) {
++        const float NEWINTERVALMS = std::chrono::duration<float, std::milli>(frameInterval(m_fps)).count();
++        if (m_animTimer->leftMs() > NEWINTERVALMS) {
++            m_animTimer->cancel();
++            plantAnimTimer();
++        }
++    }
++
++    plantFpsPollTimer();
++}
++
+ void CImage::configure(const std::unordered_map<std::string, std::any>& props, const SP<COutput>& pOutput) {
+     reset();
+ 
+@@ -83,6 +155,8 @@ void CImage::configure(const std::unordered_map<std::string, std::any>& props, c
+ 
+     shadow.configure(m_self, props, viewport);
+ 
++    std::string framesStr;
++
+     try {
+         size      = std::any_cast<Hyprlang::INT>(props.at("size"));
+         rounding  = std::any_cast<Hyprlang::INT>(props.at("rounding"));
+@@ -97,14 +171,42 @@ void CImage::configure(const std::unordered_map<std::string, std::any>& props, c
+         reloadTime     = std::any_cast<Hyprlang::INT>(props.at("reload_time"));
+         reloadCommand  = std::any_cast<Hyprlang::STRING>(props.at("reload_cmd"));
+         onclickCommand = std::any_cast<Hyprlang::STRING>(props.at("onclick"));
++
++        framesStr    = std::any_cast<Hyprlang::STRING>(props.at("frames"));
++        m_defaultFps = std::any_cast<Hyprlang::FLOAT>(props.at("fps"));
++        m_fpsFile    = std::any_cast<Hyprlang::STRING>(props.at("fps_file"));
+     } catch (const std::bad_any_cast& e) {
+         RASSERT(false, "Failed to construct CImage: {}", e.what()); //
+     } catch (const std::out_of_range& e) {
+         RASSERT(false, "Missing propperty for CImage: {}", e.what()); //
+     }
+ 
++    angle = angle * M_PI / 180.0;
++
++    const auto FRAMEPATHS = splitFramePaths(framesStr);
++    if (!FRAMEPATHS.empty()) {
++        // Animated image: all frames are requested once and cycled by a timer. No reloads.
++        for (const auto& framePath : FRAMEPATHS) {
++            auto frame        = makeUnique<SFrame>();
++            frame->path       = framePath;
++            frame->resourceID = g_asyncResourceManager->requestImage(framePath, 0, nullptr);
++            m_frames.emplace_back(std::move(frame));
++        }
++
++        m_defaultFps   = std::isfinite(m_defaultFps) ? std::clamp(m_defaultFps, 0.F, MAX_ANIMATION_FPS) : 0.F;
++        m_fps          = m_defaultFps;
++        m_currentFrame = 0;
++
++        if (!m_fpsFile.empty()) {
++            m_fpsFile = absolutePath(m_fpsFile, "");
++            onFpsPoll(); // read the current value right away, then keep polling
++        }
++
++        plantAnimTimer();
++        return;
++    }
++
+     resourceID = g_asyncResourceManager->requestImage(path, m_imageRevision, nullptr);
+-    angle      = angle * M_PI / 180.0;
+ 
+     if (reloadTime > -1) {
+         try {
+@@ -121,6 +223,16 @@ void CImage::reset() {
+         imageTimer.reset();
+     }
+ 
++    if (m_animTimer) {
++        m_animTimer->cancel();
++        m_animTimer.reset();
++    }
++
++    if (m_fpsPollTimer) {
++        m_fpsPollTimer->cancel();
++        m_fpsPollTimer.reset();
++    }
++
+     if (g_pHyprlock->isTerminating())
+         return;
+ 
+@@ -129,65 +241,122 @@ void CImage::reset() {
+     if (asset && reloadTime > -1) // Don't unload asset if it's a static image
+         g_asyncResourceManager->unload(asset);
+ 
++    for (auto& frame : m_frames) {
++        frame->fb.destroyBuffer();
++        if (frame->resourceID != 0)
++            g_asyncResourceManager->unloadById(frame->resourceID);
++    }
++    m_frames.clear();
++
++    m_lastFB          = nullptr;
+     asset             = nullptr;
+     m_pendingResource = false;
+     resourceID        = 0;
+ }
+ 
+-bool CImage::draw(const SRenderData& data) {
++void CImage::renderAssetToFB(CFramebuffer& fb, const CTexture& texture) {
++    const Vector2D IMAGEPOS  = {border, border};
++    const Vector2D BORDERPOS = {0.0, 0.0};
++    const Vector2D TEXSIZE   = texture.m_vSize;
++    const float    SCALEX    = size / TEXSIZE.x;
++    const float    SCALEY    = size / TEXSIZE.y;
+ 
+-    if (resourceID == 0)
+-        return false;
++    // image with borders offset, with extra pixel for anti-aliasing when rotated
++    CBox texbox = {angle == 0 ? IMAGEPOS : IMAGEPOS + Vector2D{1.0, 1.0}, TEXSIZE};
+ 
+-    if (!asset)
+-        asset = g_asyncResourceManager->getAssetByID(resourceID);
++    texbox.w *= std::max(SCALEX, SCALEY);
++    texbox.h *= std::max(SCALEX, SCALEY);
+ 
+-    if (!asset)
+-        return true;
++    // plus borders if any
++    CBox borderBox = {angle == 0 ? BORDERPOS : BORDERPOS + Vector2D{1.0, 1.0}, texbox.size() + IMAGEPOS * 2.0};
+ 
+-    if (asset->m_iType == TEXTURE_INVALID) {
+-        g_asyncResourceManager->unload(asset);
+-        resourceID = 0;
+-        return false;
++    borderBox.round();
++
++    const Vector2D FBSIZE      = angle == 0 ? borderBox.size() : borderBox.size() + Vector2D{2.0, 2.0};
++    const int      ROUND       = roundingForBox(texbox, rounding);
++    const int      BORDERROUND = roundingForBorderBox(borderBox, rounding, border);
++
++    fb.alloc(FBSIZE.x, FBSIZE.y, true);
++    g_pRenderer->pushFb(fb.m_iFb);
++    glClearColor(0.0, 0.0, 0.0, 0.0);
++    glClear(GL_COLOR_BUFFER_BIT);
++
++    if (border > 0)
++        g_pRenderer->renderBorder(borderBox, color, border, BORDERROUND, 1.0);
++
++    texbox.round();
++    g_pRenderer->renderTexture(texbox, texture, 1.0, ROUND, HYPRUTILS_TRANSFORM_NORMAL);
++    g_pRenderer->popFb();
++}
++
++CImage::SFrame* CImage::frameToDraw(bool& loading) {
++    for (auto& frame : m_frames) {
++        if (frame->asset || frame->failed)
++            continue;
++
++        frame->asset = g_asyncResourceManager->getAssetByID(frame->resourceID);
++        if (!frame->asset) {
++            loading = true;
++            continue;
++        }
++
++        if (frame->asset->m_iType == TEXTURE_INVALID) {
++            Log::logger->log(Log::ERR, "Failed to load animation frame {}", frame->path);
++            g_asyncResourceManager->unloadById(frame->resourceID);
++            frame->asset      = nullptr;
++            frame->resourceID = 0;
++            frame->failed     = true;
++        }
+     }
+ 
+-    if (!imageFB.isAllocated()) {
++    // The current frame if it is ready, otherwise the next one that is.
++    for (size_t i = 0; i < m_frames.size(); ++i) {
++        auto& frame = m_frames[(m_currentFrame + i) % m_frames.size()];
++        if (frame->asset)
++            return frame.get();
++    }
++
++    return nullptr;
++}
+ 
+-        const Vector2D IMAGEPOS  = {border, border};
+-        const Vector2D BORDERPOS = {0.0, 0.0};
+-        const Vector2D TEXSIZE   = asset->m_vSize;
+-        const float    SCALEX    = size / TEXSIZE.x;
+-        const float    SCALEY    = size / TEXSIZE.y;
++bool CImage::draw(const SRenderData& data) {
++    CFramebuffer* fb      = nullptr;
++    bool          loading = false;
+ 
+-        // image with borders offset, with extra pixel for anti-aliasing when rotated
+-        CBox texbox = {angle == 0 ? IMAGEPOS : IMAGEPOS + Vector2D{1.0, 1.0}, TEXSIZE};
++    if (!m_frames.empty()) {
++        SFrame* frame = frameToDraw(loading);
++        if (!frame)
++            return loading;
+ 
+-        texbox.w *= std::max(SCALEX, SCALEY);
+-        texbox.h *= std::max(SCALEX, SCALEY);
++        if (!frame->fb.isAllocated())
++            renderAssetToFB(frame->fb, *frame->asset);
+ 
+-        // plus borders if any
+-        CBox borderBox = {angle == 0 ? BORDERPOS : BORDERPOS + Vector2D{1.0, 1.0}, texbox.size() + IMAGEPOS * 2.0};
++        fb = &frame->fb;
++    } else {
++        if (resourceID == 0)
++            return false;
+ 
+-        borderBox.round();
++        if (!asset)
++            asset = g_asyncResourceManager->getAssetByID(resourceID);
+ 
+-        const Vector2D FBSIZE      = angle == 0 ? borderBox.size() : borderBox.size() + Vector2D{2.0, 2.0};
+-        const int      ROUND       = roundingForBox(texbox, rounding);
+-        const int      BORDERROUND = roundingForBorderBox(borderBox, rounding, border);
++        if (!asset)
++            return true;
+ 
+-        imageFB.alloc(FBSIZE.x, FBSIZE.y, true);
+-        g_pRenderer->pushFb(imageFB.m_iFb);
+-        glClearColor(0.0, 0.0, 0.0, 0.0);
+-        glClear(GL_COLOR_BUFFER_BIT);
++        if (asset->m_iType == TEXTURE_INVALID) {
++            g_asyncResourceManager->unload(asset);
++            resourceID = 0;
++            return false;
++        }
+ 
+-        if (border > 0)
+-            g_pRenderer->renderBorder(borderBox, color, border, BORDERROUND, 1.0);
++        if (!imageFB.isAllocated())
++            renderAssetToFB(imageFB, *asset);
+ 
+-        texbox.round();
+-        g_pRenderer->renderTexture(texbox, *asset, 1.0, ROUND, HYPRUTILS_TRANSFORM_NORMAL);
+-        g_pRenderer->popFb();
++        fb = &imageFB;
+     }
+ 
+-    CTexture* tex    = &imageFB.m_cTex;
++    m_lastFB = fb;
++
++    CTexture* tex    = &fb->m_cTex;
+     CBox      texbox = {{}, tex->m_vSize};
+ 
+     if (firstRender) {
+@@ -206,7 +375,7 @@ bool CImage::draw(const SRenderData& data) {
+     texbox.rot = angle;
+     g_pRenderer->renderTexture(texbox, *tex, data.opacity, 0, HYPRUTILS_TRANSFORM_FLIPPED_180);
+ 
+-    return data.opacity < 1.0;
++    return data.opacity < 1.0 || loading;
+ }
+ 
+ void CImage::onAssetUpdate(ResourceID id, ASP<CTexture> newAsset) {
+@@ -228,12 +397,12 @@ void CImage::onAssetUpdate(ResourceID id, ASP<CTexture> newAsset) {
+ }
+ 
+ CBox CImage::getBoundingBoxWl() const {
+-    if (!imageFB.isAllocated())
++    if (!m_lastFB || !m_lastFB->isAllocated())
+         return CBox{};
+ 
+     return {
+-        Vector2D{pos.x, viewport.y - pos.y - imageFB.m_cTex.m_vSize.y},
+-        imageFB.m_cTex.m_vSize,
++        Vector2D{pos.x, viewport.y - pos.y - m_lastFB->m_cTex.m_vSize.y},
++        m_lastFB->m_cTex.m_vSize,
+     };
+ }
+ 
+diff --git a/src/renderer/widgets/Image.hpp b/src/renderer/widgets/Image.hpp
+index 03a3597..4434d81 100644
+--- a/src/renderer/widgets/Image.hpp
++++ b/src/renderer/widgets/Image.hpp
+@@ -11,6 +11,7 @@
+ #include <filesystem>
+ #include <unordered_map>
+ #include <any>
++#include <vector>
+ 
+ struct SPreloadedAsset;
+ class COutput;
+@@ -37,6 +38,22 @@ class CImage : public IWidget {
+     void         plantTimer();
+ 
+   private:
++    // One frame of an animated image (`frames = ...`).
++    struct SFrame {
++        std::string   path;
++        ResourceID    resourceID = 0;
++        ASP<CTexture> asset      = nullptr;
++        bool          failed     = false;
++        CFramebuffer  fb;
++    };
++
++    void                            renderAssetToFB(CFramebuffer& fb, const CTexture& texture);
++    SFrame*                         frameToDraw(bool& loading);
++    void                            plantAnimTimer();
++    void                            plantFpsPollTimer();
++    void                            onAnimTick();
++    void                            onFpsPoll();
++
+     AWP<CImage>                     m_self;
+ 
+     CFramebuffer                    imageFB;
+@@ -70,4 +87,14 @@ class CImage : public IWidget {
+ 
+     ASP<CTexture>                   asset = nullptr;
+     CShadowable                     shadow;
++
++    // animation
++    std::vector<UP<SFrame>> m_frames;
++    size_t                  m_currentFrame = 0;
++    float                   m_defaultFps   = 4.F;
++    float                   m_fps          = 4.F;
++    std::string             m_fpsFile;
++    ASP<CTimer>             m_animTimer;
++    ASP<CTimer>             m_fpsPollTimer;
++    const CFramebuffer*     m_lastFB = nullptr;
+ };

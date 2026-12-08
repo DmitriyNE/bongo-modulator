@@ -1,17 +1,14 @@
 # Changelog
 
 ## [Unreleased]
-- Initial project scaffolding
-- Daemon periodically signals Hyprlock with SIGUSR2
-- FPS can be adjusted with `mode fps`
-- State shared via `state.json` between CLI and daemon
-- CLI updates are sent to the daemon over a Unix socket
-- `next-image` retrieves frames from the daemon
-- Hyprlock process detection via `--process`
-- Default YOLOv8 model now downloaded from `salim4n/yolov8n-detect-onnx`
-- macOS camera tries RAWRGB first and falls back to MJPEG
-- ONNX MaxPool padding now uses reflect mode
-- Resize ops replaced with identity when unsupported
-- Camera tries multiple formats, logging any failures
-- Pad tensors expanded to match input rank
-- NV12 capture removed due to decoding issues
+
+Rewritten from scratch. The previous design hammered hyprlock with SIGUSR2 so that `reload_cmd`
+would swap frames, and that crashes hyprlock.
+
+- Add a hyprlock patch for animated `image` widgets: `frames`, `fps` and `fps_file`.
+- Add `bongo-modulator lock`. It wraps the locker and turns the webcam face size into the
+  animation frame rate.
+- Add `bongo-modulator sense` for live tuning, and `bongo-modulator cameras` to list devices.
+- Read the configuration from `$XDG_CONFIG_HOME/bongo-modulator/config.toml`. The camera is
+  selectable by path or by name.
+- Add a flake with `overlays.default`, which provides `bongo-modulator` and `hyprlock-bongo`.

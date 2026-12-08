@@ -1,0 +1,50 @@
+# bongo-modulator config. Copy to $XDG_CONFIG_HOME/bongo-modulator/config.toml
+# (usually ~/.config/bongo-modulator/config.toml). Every key is optional; the values
+# below are the defaults. Unknown keys are an error, so typos don't go unnoticed.
+
+[camera]
+# Which webcam to watch. Either an absolute device path (a /dev/v4l/by-id/... link is
+# stable across reboots and replugging) or a case-insensitive substring of the camera
+# name. Leave unset to use the first capture device. `bongo-modulator cameras` lists them.
+# device = "/dev/v4l/by-id/usb-<Vendor>_<Model>_<serial>-video-index0"
+# device = "Poly Studio P5"
+width = 640
+height = 480
+# Frames per second run through face detection.
+sample_hz = 6.0
+# Box-downscale before detection (2 = 640x480 -> 320x240). Faster, but far faces vanish sooner.
+downscale = 2
+# Seconds between retries when the camera is busy, missing, or fails mid-stream.
+retry_s = 5.0
+
+[detector]
+# Smallest face to look for, in pixels of the downscaled frame (>= 20).
+min_face_px = 20
+# SeetaFace score threshold: lower finds more faces but also more false positives.
+score_threshold = 2.0
+
+[proximity]
+# Width of the largest face divided by the frame width. Run `bongo-modulator sense`
+# and walk around to find good values for your desk and camera.
+far = 0.06   # at or below: nobody close, the cat idles
+near = 0.35  # at or above: someone is right in front, maximum bongo
+# Keep the last value this long after the face disappears (rides over missed detections).
+hold_s = 1.0
+# Smoothing time constants: ramp up fast, calm down slowly.
+attack_s = 0.3
+release_s = 2.5
+
+[output]
+# Animation frames per second. With a two-frame (paws up / paws down) animation,
+# slaps per second are half of this.
+idle_fps = 2.0
+max_fps = 20.0
+# Only rewrite the fps file when the value moves by more than this.
+min_change = 0.2
+# Must match `fps_file` in the hyprlock image widget.
+# Default: $XDG_RUNTIME_DIR/bongo-modulator/fps
+# fps_file = "/run/user/1000/bongo-modulator/fps"
+
+[lock]
+# Locker started by `bongo-modulator lock`; arguments after `--` are appended.
+command = ["hyprlock"]

@@ -6,38 +6,24 @@ on:
   pull_request:
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
     environment: CI
     steps:
-      - uses: actions/checkout@v4
-        # checkout the PR branch itself (not the merge commit) so Cargo.nix/Cargo.lock stay in sync
-        with:
-          ref: ${{ github.head_ref }}
+      - uses: actions/checkout@v6
 
-      - uses: DeterminateSystems/nix-installer-action@v17
+      - uses: DeterminateSystems/nix-installer-action@v21
 
       - uses: cachix/cachix-action@v16
         with:
           name: bongo-modulator
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      - name: Run flake checks
-        run: nix flake check
-
-      - name: Build package
-        # Build the main bongo-modulator derivation
-        run: nix build .#packages.x86_64-linux.default
+      - name: Flake checks (bongo-modulator with tests, patched hyprlock)
+        run: nix flake check -L
 
       - name: Check formatting
-        run: nix develop --command cargo fmt --all -- --check
+        run: nix develop -c cargo fmt -- --check
 
       - name: Lint
-        run: |
-          nix build --out-link result-clippy .#clippyCheck
-          cachix push bongo-modulator result-clippy
-
-      - name: Test
-        run: |
-          nix build --out-link result-nextest .#nextestCheck
-          cachix push bongo-modulator result-nextest
+        run: nix develop -c cargo clippy --all-targets -- -D warnings

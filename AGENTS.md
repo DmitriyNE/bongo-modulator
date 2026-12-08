@@ -1,27 +1,53 @@
-# Contribution Guidelines
+# Contribution guidelines
 
-- Use `cargo fmt` before committing.
-- Commit messages should be in imperative mood and under 72 characters.
-- Run `cargo clippy -- -D warnings` and `cargo nextest run` before commit.
-- Prefer writing property tests with `proptest` when applicable.
-- Use only the tools provided by `nix develop`. Either enter the dev shell
-  interactively with `nix develop` or prefix commands with `nix develop -c` so
-  tools like `cargo fmt`, `cargo clippy`, and `cargo nextest` are available.
-- Ensure the Nix flake stays in sync with project dependencies:
-  - After updating `Cargo.toml` or `Cargo.lock`, regenerate `Cargo.nix` in the dev shell:
-    ```bash
-    nix develop -c cargo2nix --overwrite
-    ```
-  - For faster local iteration, you can disable the lock-hash check by setting:
-    ```bash
-    export BONGO_IGNORE_LOCK_HASH=1
-    ```
-    Note: CI enforces lock-file consistency, so do not commit with this enabled.
-- After building, push the resulting store paths to Cachix with
-  `cachix push bongo-modulator`.
-- Target POSIX-compliant systems only (Linux and macOS). Windows is unsupported.
-- Camera capture should use the `nokhwa` crate for Linux and macOS.
-- Building `nokhwa` requires `libclang`. Ensure it is available and that the
-  `LIBCLANG_PATH` environment variable points to its library directory.
-- On Linux, the build also needs Video4Linux headers. Provide them via your
-  package manager or the Nix flake.
+See `README.md` for what this is and how it is wired into hyprlock and hypridle.
+
+## Conventions
+
+- Run `cargo fmt` before committing.
+- Commit messages are in the imperative mood, with a subject under 72 characters.
+- Run `cargo clippy --all-targets -- -D warnings` and `cargo test` before committing.
+- Prefer property tests with `proptest` where they fit.
+- Use the tools from `nix develop`: either enter the dev shell, or prefix commands with
+  `nix develop -c`.
+- Linux only, because the project relies on V4L2 and hyprlock. Keep the Rust code pure Rust (no
+  bindgen, no system libraries) so that the Nix build stays trivial.
+- Tunables belong in the XDG config file (`src/config.rs`). Every new key needs a default, an
+  entry in `config.example.toml`, and validation. A test checks that the example matches the
+  defaults.
+
+## Layout
+
+- `src/`: the Rust binary.
+  - `config.rs`: XDG config file.
+  - `camera.rs`: V4L2 capture via `linuxvideo`.
+  - `detect.rs`: SeetaFace via `rustface`.
+  - `modulator.rs`: face size → fps.
+  - `output.rs`: atomic fps file writer.
+  - `sensor.rs`: the sampling loop.
+  - `main.rs`: CLI with `lock`, `sense` and `cameras`.
+- `assets/`: the SeetaFace frontal model (BSD-2-Clause), embedded with `include_bytes!`.
+- `tests/fixtures/`: test images.
+- `nix/hyprlock-animated-image.patch`: a hyprlock patch that adds `frames`, `fps` and `fps_file` to
+  `image`.
+- `nix/package.nix`: the Rust package.
+- `flake.nix`: provides `overlays.default` (`bongo-modulator` and `hyprlock-bongo`), packages, a
+  dev shell and checks.
+
+## Building and checking
+
+```bash
+nix build .#bongo-modulator   # result/bin/bongo-modulator
+nix build .#hyprlock-bongo    # patched hyprlock
+nix flake check               # builds both and runs the Rust tests
+```
+
+A flake only sees git-tracked files, so `git add` new files before running `nix build`.
+
+## Updating
+
+- `cargo update` updates the Cargo dependencies. `nix/package.nix` reads `Cargo.lock` directly,
+  so nothing needs regenerating.
+- `nix flake update` updates nixpkgs. Consumers apply the overlay to their own nixpkgs, so the
+  patch must apply to whatever hyprlock they ship. After a hyprlock release, rebase the patch onto
+  the new tag and check that `nix build .#hyprlock-bongo` still works.
